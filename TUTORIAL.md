@@ -1,1126 +1,683 @@
-# Building an Evidence-Grounded Investigation Agent with Amazon Bedrock AgentCore: LedgerFlow
+# Designing Reliable AI Agents with Amazon Bedrock AgentCore: Lessons from LedgerFlow
 
-LedgerFlow is a proof of concept for investigating billing incidents using Amazon Bedrock AgentCore and AWS-managed services.
+AI agents can do more than generate responses. They can investigate problems, retrieve information, use tools, maintain context, and propose actions based on evidence.
 
-The system helps support engineers investigate duplicate invoices, payment timeouts, retry failures, and configuration issues. It gathers operational evidence, identifies relationships between records, and produces a structured report explaining what happened and what should happen next.
+As agents become more capable, however, a fundamental architectural question emerges: how much responsibility should be delegated to the model, and how much should remain under deterministic application control?
 
-The agent can reason about an incident, but it cannot change financial records. Authorization, data access, workflow state, evidence validation, and report publication remain under application control.
+This question becomes particularly important in business systems where an incorrect conclusion, unauthorized data access, or unintended action can have financial consequences.
 
-This tutorial walks through how LedgerFlow works, from receiving an investigation request to retrieving evidence, managing context, recovering from failures, and validating the final report. It also explains the AWS services, Python modules, and implementation decisions behind the system.
+LedgerFlow is a proof of concept that explores these challenges using Amazon Bedrock AgentCore. It investigates billing incidents by combining language-model reasoning with structured operational data, semantic retrieval, controlled tools, persistent memory, and durable workflows.
 
-For the business requirements and expected outcomes, see [CASE_STUDY.md](CASE_STUDY.md). Deployment instructions are maintained separately in [DEPLOYMENT.md](DEPLOYMENT.md).
+The purpose of this tutorial is to explain the architectural concepts behind reliable agents and show how LedgerFlow demonstrates them.
 
-## 1. What LedgerFlow demonstrates
+## 1. From language models to agent systems
 
-Consider a support engineer investigating why a customer received two invoices for the same subscription renewal.
+A language model receives input and generates output. On its own, it does not necessarily have access to current business data, the ability to call external systems, or a reliable way to preserve workflow state.
 
-The customer reports that the problem appeared after deployment 3.8.2. The engineer needs to determine whether the deployment caused the duplicate, what evidence supports that conclusion, and what remediation should be considered.
+An agent system extends the model with capabilities such as:
 
-Answering this requires information from several sources:
+- **Reasoning:** Interpreting a goal and determining what information is needed.
+- **Tool use:** Interacting with external systems to retrieve information or perform operations.
+- **Retrieval:** Finding relevant information outside the model's training data.
+- **Memory:** Retaining useful context across interactions.
+- **Orchestration:** Coordinating the steps required to complete a task.
+- **Evaluation:** Checking whether the agent's behavior and outputs satisfy expectations.
 
-- Invoice records showing the duplicate charges.
-- Application logs showing the original request, timeout, and retry.
-- Deployment records describing changes to the retry handler.
-- Operational runbooks defining the expected idempotency behavior.
-- Current invoice state to distinguish unresolved issues from already reconciled incidents.
+These capabilities turn a model into part of a larger software system.
 
-LedgerFlow collects and relates these records before producing a report.
+The distinction matters because a model's ability to generate plausible text is different from a system's ability to produce reliable operational results.
 
-For the canonical investigation, the expected conclusion is that deployment 3.8.2 introduced retry behavior that generated a new idempotency key after certain timeouts. This allowed a retry to create another invoice for the same renewal.
+### The LedgerFlow example
 
-The agent must support that conclusion with evidence rather than relying on the incident description alone.
+Suppose a support engineer asks:
 
-The same investigation framework also handles other scenarios, including unresolved payment timeouts, reconciled transactions, payment-provider failures, configuration errors, and high-volume retry histories.
+> Why did a customer receive duplicate invoices after a deployment?
 
-### The architectural approach
+A language model might explain common causes of duplicate invoices, such as retry failures or incorrect idempotency handling.
 
-LedgerFlow uses **AgentCore Runtime to host an application-controlled investigation workflow**.
+That explanation could be technically reasonable without establishing what actually happened.
 
-The model helps classify the task, refine evidence queries, and synthesize findings. Application code determines which tools can run, which records can be accessed, how evidence is validated, and when workflow state changes.
+An agent needs to investigate the specific incident.
 
-This differs from AgentCore Harness, which provides a managed model-and-tool orchestration loop. LedgerFlow uses Runtime because its investigation stages, retrieval policies, context boundaries, and recovery behavior are explicitly controlled by the application.
+It may need to retrieve the invoices, examine payment-processing logs, identify the relevant deployment, and compare the observed behavior with an operational runbook.
 
-The result is a system where model reasoning is flexible, but the operational workflow is bounded and verifiable.
+The answer should emerge from those records.
 
-## 2. How an investigation works
+LedgerFlow demonstrates this distinction by treating the model as a reasoning component within an evidence-driven investigation system.
 
-An investigation begins when an authenticated support engineer submits a customer, incident, and investigation request through the LedgerFlow console.
+## 2. Agent orchestration: who controls the workflow?
 
-The application starts a durable workflow and invokes the agent hosted in AgentCore Runtime.
+One of the first architectural decisions in an agent system is how the model interacts with tools and how the overall task progresses.
 
-The agent first classifies the task and refines the investigation objective. LedgerFlow then selects a predefined retrieval policy, calls the authorized tools, and collects evidence from operational records and technical documentation.
+There are two broad approaches.
 
-After retrieval, the application normalizes the evidence, derives structured claims, loads relevant memory, and builds a bounded context for report synthesis.
+### Model-directed orchestration
 
-The resulting report must pass deterministic validation before publication. A separate workflow audit then checks the persisted evidence and execution records.
+In a model-directed system, the model decides which tool to call, interprets the result, and determines what to do next.
 
-### End-to-end workflow
-
-```mermaid
-flowchart TD
-    Operator["Authenticated support engineer"]
-    API["LedgerFlow API"]
-    Workflow["AWS Step Functions"]
-    Runtime["AgentCore Runtime"]
-
-    Planner["Bounded planning"]
-    Policy["Deterministic retrieval policy"]
-    Gateway["AgentCore Gateway"]
-    Sources["DynamoDB and S3 Vectors"]
-
-    Evidence["Evidence normalization and typed claims"]
-    Memory["AgentCore Memory"]
-    Context["Context compaction"]
-    Synthesis["Bedrock Converse synthesis"]
-
-    Gate["Pre-publication validation"]
-    Report["Published report"]
-    Audit["Independent workflow audit"]
-    Records["DynamoDB checkpoints and events"]
-
-    Operator --> API
-    API --> Workflow
-    Workflow --> Runtime
-
-    Runtime --> Planner
-    Planner --> Policy
-    Policy --> Gateway
-    Gateway --> Sources
-    Sources --> Evidence
-
-    Memory --> Context
-    Evidence --> Context
-    Context --> Synthesis
-    Synthesis --> Gate
-    Gate --> Report
-
-    Runtime -.-> Records
-    Workflow -.-> Records
-    Report --> Audit
-    Records --> Audit
-```
-
-The workflow has several important boundaries.
-
-**AgentCore Runtime** hosts the Python investigation application.
-
-**Bedrock Converse** provides bounded model reasoning for planning, optional context summarization, and report synthesis.
-
-**AgentCore Gateway** exposes narrow read-only tools instead of giving the model direct access to operational data stores.
-
-**AgentCore Policy and application validation** enforce tool-use and tenant restrictions.
-
-**AgentCore Memory** provides relevant historical context without replacing current operational evidence.
-
-**Step Functions and DynamoDB** manage durable workflow execution, checkpoints, recovery, and auditing.
-
-These responsibilities remain separate throughout the investigation.
-
-## 3. Running bounded investigations in AgentCore Runtime
-
-AgentCore Runtime provides the managed execution environment for LedgerFlow's Python application.
-
-It handles runtime hosting, sessions, isolation, scaling, endpoints, and runtime telemetry. The application running inside Runtime implements the investigation stages and their safety boundaries.
-
-### Planning with Bedrock Converse
-
-When `ENABLE_MODEL_REASONING=ENABLED` and `MODEL_ID` is configured, LedgerFlow uses Bedrock Converse to interpret the investigation request.
-
-The deployed development stack uses:
+The process may look like this:
 
 ```text
-amazon.nova-micro-v1:0
+User objective
+      |
+      v
+Model reasoning
+      |
+      v
+Select tool
+      |
+      v
+Execute tool
+      |
+      v
+Observe result
+      |
+      +----> Continue reasoning
+      |
+      v
+Final response
 ```
 
-The planner receives a bounded JSON input packet and returns a structured plan.
+This approach is flexible.
 
-Its responsibilities are limited to:
+The agent can adapt its investigation based on new observations without every possible sequence being predefined.
 
-- Classifying the task.
-- Refining the investigation objective.
-- Producing an incident query.
-- Producing an evidence retrieval query.
+However, it also requires controls around tool permissions, execution limits, stopping conditions, and the validity of actions.
 
-The planner cannot choose an arbitrary tenant, grant permissions, or authorize new tools.
+Amazon Bedrock AgentCore Harness supports managed agent-loop execution for this style of orchestration.
 
-Its output is validated by `ledgerflow/planner.py` before the application proceeds.
+### Application-directed orchestration
 
-### Selecting a retrieval policy
-
-LedgerFlow maps the validated `task_type` to a predefined policy in `ledgerflow/retrieval_policies.py`.
-
-The supported task types are:
-
-- `investigation`
-- `explanation`
-- `verification`
-
-Each task type has a specific retrieval strategy.
-
-| Policy             | Retrieval behavior                                                                       | Limits                                              |
-| ------------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `investigation-v1` | Collects incident, invoice, log, deployment, hybrid vector evidence, and verified memory | 500 logs, 8 vector results                          |
-| `explanation-v1`   | Uses incident and deployment context with runbook-focused semantic retrieval             | 5 vector results; no invoice, log, or memory lookup |
-| `verification-v1`  | Uses current structured operational records and authoritative runbook corroboration      | 250 logs, 8 vector results                          |
-
-These policies determine which sources can be queried and how the results are ranked.
-
-The model can refine a query, but it cannot invent a retrieval policy or override the source restrictions.
-
-The console also provides a **Task type** selector. Operators can choose a task explicitly or allow the planner to classify it.
-
-Both paths use the same deterministic policy registry.
-
-### Handling planner failures
-
-LedgerFlow does not require a successful model response to preserve its workflow boundaries.
-
-If the planner is unavailable or returns invalid JSON, the application uses:
-
-1. An explicit task type supplied through the UI or API, when present.
-2. A small deterministic keyword-based classification.
-3. The bounded `investigation-v1` policy as the final fallback.
-
-This fallback keeps retrieval within an established policy rather than attempting to reproduce the model's reasoning.
-
-The runtime records the selected task type, policy ID, source list, ranking strategy, and limits in a `retrieval_policy` event.
-
-### Managing prompts with Bedrock Prompt Management
-
-LedgerFlow stores its fixed model instructions in Amazon Bedrock Prompt Management rather than assembling them directly in Python.
-
-The managed prompts cover:
-
-- Investigation planning.
-- Context compaction.
-- Report synthesis.
-
-Each prompt accepts a bounded JSON packet through an `input` variable.
-
-The `PromptSelectionsTable` stores the active immutable prompt version ARN for each stage. When no selection is present, LedgerFlow uses the CloudFormation-created version 1.
-
-Administrators manage prompts through the console's **Prompt library** tab. They can edit native Bedrock drafts, create new prompts, publish immutable versions, and activate a selected version.
-
-The editor writes directly to Bedrock Prompt Management, so there is no separate application-owned prompt store.
-
-Prompt versioning makes it possible to change model instructions without changing the application's authorization, retrieval, or evidence contracts.
-
-## 4. Connecting the agent to operational data
-
-LedgerFlow uses AgentCore Gateway as the controlled entry point for operational tools.
-
-Instead of granting the agent direct DynamoDB or S3 access, the application exposes a small set of Lambda-backed operations.
-
-### Gateway tools
-
-The investigation tool set contains six read-only operations:
-
-| Tool                        | Purpose                                                 |
-| --------------------------- | ------------------------------------------------------- |
-| `search_incidents`          | Finds incident records matching the authorized scope    |
-| `get_customer_invoices`     | Retrieves customer invoice records                      |
-| `get_application_logs`      | Retrieves application logs relevant to an investigation |
-| `get_deployments`           | Retrieves deployment history and changes                |
-| `search_evidence`           | Searches technical documentation and runbooks           |
-| `get_current_invoice_state` | Retrieves the current authoritative invoice state       |
-
-A typical tool request follows this path:
-
-```text
-AgentCore Runtime
-       |
-       v
-AgentCore Gateway
-       |
-       v
-Policy decision
-       |
-       v
-Lambda tool handler
-       |
-       v
-Tenant validation
-       |
-       v
-DynamoDB or S3 Vectors
-       |
-       v
-Structured observation
-```
-
-Gateway provides the tool interface, while the Lambda handlers perform the underlying data access.
-
-Each handler validates the tenant scope independently before returning records.
-
-### Enforcing access with AgentCore Policy
-
-LedgerFlow uses AgentCore Policy to express access restrictions around Gateway operations.
-
-The investigation policy is designed around four rules:
-
-- Support users may call approved read-only investigation tools.
-- Data access must remain within the authenticated principal's tenant scope.
-- Financial mutations are prohibited in the POC.
-- Any future state-changing operation would require a current, matching approval.
-
-The model cannot change these rules.
-
-For example, a retrieved runbook or log entry might contain text instructing the agent to ignore tenant restrictions. LedgerFlow treats that text as untrusted evidence, not as an authorization instruction.
-
-The CloudFormation defaults configure:
-
-```text
-GatewayPolicyMode=ENFORCE
-PolicyEnforcementMode=ACTIVE
-```
-
-Controlled deployments can explicitly select `LOG_ONLY` modes for observation, but logging does not provide enforcement.
-
-The Lambda handlers continue to enforce tenant boundaries and read-only behavior independently of the Gateway policy mode.
-
-### Establishing identity
-
-LedgerFlow uses Cognito for operator authentication and IAM roles for deployed workloads.
-
-The inbound identity includes information such as:
-
-```text
-principal_id
-tenant_id
-roles
-approval_scope
-```
-
-The web API derives the operator's tenant scope from authenticated Cognito claims rather than trusting a tenant ID supplied in the request body.
-
-Gateway targets validate that scope again before returning data.
-
-This prevents a caller from changing a request parameter to access another tenant's records.
-
-The Runtime workload uses IAM roles for AWS access without embedding long-lived credentials in the container.
-
-## 5. Retrieving structured and semantic evidence
-
-LedgerFlow uses different storage services for different kinds of information.
-
-Current operational records require exact lookup and consistent state. Technical documents benefit from semantic and lexical search. Reports, fixtures, and other artifacts need ordinary object storage.
-
-### DynamoDB for operational records
-
-DynamoDB stores structured information such as:
-
-- Incidents and invoices.
-- Application logs.
-- Deployment records.
-- Verified memory facts.
-- Workflow checkpoints.
-- Operation status.
-- Durable execution events.
-
-These records support keyed lookups, conditional writes, expiration, and concurrency control.
-
-They remain the authoritative source for current operational state.
-
-### Standard S3 for artifacts
-
-A standard S3 bucket stores:
-
-- Original JSONL fixtures.
-- Runbooks and deployment documents.
-- Generated reports.
-- Evaluation cases.
-- Exported traces and benchmark results.
-
-### S3 Vectors for searchable documentation
-
-LedgerFlow uses an S3 vector bucket to store document embeddings and searchable chunks.
-
-The index is configured as an `ENHANCED` vector index with:
-
-- An embedding dimension matching the selected model.
-- A compatible distance metric, normally cosine for normalized embeddings.
-- Filterable metadata for tenant, source type, status, version, authority, and effective time.
-- Full-text search configuration for titles and passages.
-- Non-filterable metadata for larger returned passages.
-- SSE-KMS encryption and cost-allocation tags.
-
-Index settings that affect vector compatibility are treated as versioned schema decisions.
-
-An incompatible change should result in a new index, such as `evidence-v2`, rather than modifying the existing index in place.
-
-### Ingesting documentation
-
-Each document is divided into chunks before indexing.
-
-For each chunk, LedgerFlow:
-
-1. Generates an embedding using a Bedrock embedding model.
-2. Assigns a stable source identifier.
-3. Stores the vector with source metadata and searchable text.
-4. Records the document version and checksum.
+In an application-directed system, software defines the workflow stages while the model performs reasoning within selected stages.
 
 For example:
 
 ```text
-RUNBOOK-014
-     |
-     v
-Document chunking
-     |
-     +--> RUNBOOK-014#chunk-0
-     +--> RUNBOOK-014#chunk-1
-     |
-     v
-Bedrock embeddings
-     |
-     v
-S3 Vectors PutVectors
+Interpret request
+      |
+      v
+Select permitted evidence sources
+      |
+      v
+Retrieve evidence
+      |
+      v
+Analyze relationships
+      |
+      v
+Generate explanation
+      |
+      v
+Validate result
 ```
 
-Stable identifiers allow retrieved passages to be connected back to their source documents.
+The model can influence the content of the investigation without controlling every transition.
 
-### Hybrid evidence search
+This approach is useful when the process has strict requirements around data access, auditing, recovery, or output validation.
 
-Consider the query:
+### How LedgerFlow demonstrates the concept
+
+LedgerFlow uses AgentCore Runtime to host an application-directed investigation.
+
+The model can classify an investigation, refine search queries, and explain evidence.
+
+The application determines which retrieval strategies are available, which tools can run, and what must be validated before a report is accepted.
+
+The important lesson is that **agent autonomy is an architectural choice, not an inherent property of using a language model**.
+
+Different applications require different levels of autonomy.
+
+## 3. Bounded autonomy and the principle of least authority
+
+An autonomous agent can make decisions, but those decisions should not automatically carry operational authority.
+
+This leads to the principle of **bounded autonomy**: give the model freedom to reason within a defined scope, while keeping sensitive permissions and consequential actions outside its control.
+
+The related security principle is least privilege, which grants a component only the permissions required to perform its task.
+
+For AI agents, it is useful to distinguish three forms of authority:
+
+| Authority           | Meaning                                                      |
+| ------------------- | ------------------------------------------------------------ |
+| Reasoning authority | The ability to interpret information and propose conclusions |
+| Tool authority      | The ability to access specific external capabilities         |
+| Action authority    | The ability to change business or operational state          |
+
+An agent may need reasoning authority and limited tool authority without requiring action authority.
+
+### Why prompts are not security controls
+
+A system prompt can instruct an agent not to perform unauthorized actions.
+
+That instruction is useful for shaping behavior, but it is not equivalent to an enforceable permission boundary.
+
+Models can misunderstand instructions, encounter conflicting context, or process malicious instructions embedded in retrieved material.
+
+Therefore, authorization should be enforced by systems outside the model.
+
+### How LedgerFlow demonstrates the concept
+
+LedgerFlow's agent can retrieve invoice records, logs, deployment history, and technical documentation.
+
+It cannot modify invoices, issue refunds, or change payment state.
+
+Amazon Bedrock AgentCore Gateway exposes a narrow tool interface, while AgentCore Policy and backend validation enforce access restrictions.
+
+The model may recommend reconciling an invoice, but the recommendation does not authorize the operation.
+
+This creates a clear separation between **deciding what should happen** and **having permission to make it happen**.
+
+## 4. Tools as controlled capabilities
+
+Tool use is one of the defining features of an agent.
+
+A tool connects model reasoning to an external capability, such as searching records, querying an API, or executing a business operation.
+
+However, the design of the tool interface strongly influences the safety and reliability of the agent.
+
+### Broad versus narrow tools
+
+Consider two possible interfaces.
+
+A broad tool might allow the agent to execute arbitrary database queries.
+
+A narrow tool might allow it to retrieve invoices belonging to an authorized customer.
+
+Both provide access to data, but their risk profiles are very different.
+
+Narrow tools make it easier to enforce input validation, authorization, resource limits, and predictable output structures.
+
+They also make the agent's available capabilities easier to understand.
+
+### AgentCore Gateway
+
+AgentCore Gateway provides a managed interface for exposing external capabilities as agent tools.
+
+The gateway acts as an integration boundary between the agent and the systems it needs to access.
+
+This allows tool discovery and invocation to be separated from the implementation of the underlying services.
+
+### How LedgerFlow demonstrates the concept
+
+LedgerFlow exposes read-only tools for specific investigation operations, such as retrieving invoices, examining application logs, and searching documentation.
+
+The agent requests information through those tools rather than accessing the underlying databases directly.
+
+Each tool applies its own input and tenant validation.
+
+This illustrates a general principle:
+
+**An agent should interact with business systems through explicit capabilities, not unrestricted infrastructure access.**
+
+## 5. Identity, authorization, and trust boundaries
+
+Agents often operate on behalf of users.
+
+That creates two distinct identity questions:
+
+1. Who is requesting the task?
+2. What is the agent allowed to access while performing it?
+
+These questions should not be answered by the model.
+
+### Authentication versus authorization
+
+Authentication establishes identity.
+
+Authorization determines which resources and operations that identity may access.
+
+For example, a support engineer may be authenticated successfully but authorized to investigate only customers within a particular tenant.
+
+The agent should inherit that restriction.
+
+A user-provided customer identifier must not be sufficient to expand access.
+
+### Defense in depth
+
+A robust architecture applies authorization at more than one boundary.
+
+An API can validate the user's tenant scope before starting an investigation.
+
+A tool gateway can enforce tool-access policy.
+
+The backend handling the request can independently validate the tenant and resource identifiers.
+
+These checks reduce dependence on any single control.
+
+### How LedgerFlow demonstrates the concept
+
+LedgerFlow uses Cognito to authenticate operators and derive their tenant context.
+
+Its tool-access boundary uses AgentCore Gateway and Policy, with additional validation inside the tool handlers.
+
+The Runtime workload uses IAM roles for AWS access.
+
+The model does not choose the authenticated tenant or grant itself additional permissions.
+
+The broader lesson is that **identity and authorization belong to the execution environment, not to the model's reasoning process**.
+
+## 6. Retrieval-augmented generation: grounding models in external knowledge
+
+Language models have limitations when answering questions about current or private information.
+
+Their training data may be outdated, incomplete, or unrelated to the specific incident.
+
+Retrieval-augmented generation, or RAG, addresses this by supplying relevant external information as part of the model's working context.
+
+A basic RAG workflow looks like this:
 
 ```text
-Why did ACME-482 receive duplicate invoices after deployment 3.8.2?
+Question
+   |
+   v
+Retrieve relevant information
+   |
+   v
+Add information to model context
+   |
+   v
+Generate grounded response
 ```
 
-LedgerFlow prepares:
+The quality of the response depends heavily on what was retrieved.
 
-- The original query text for lexical search.
-- An embedding for semantic search.
-- A server-derived metadata filter for tenant and document status.
+### Structured retrieval versus semantic retrieval
 
-The query is submitted to S3 Vectors using its hybrid retrieval capabilities.
+Not all information should be retrieved in the same way.
 
-Lexical search helps locate exact identifiers such as `ACME-482`, `3.8.2`, and `PaymentTimeoutException`.
+Structured retrieval is appropriate when the system needs exact records.
 
-Semantic search helps retrieve related material even when the wording differs, such as a runbook describing how retries must preserve idempotency keys.
+For example, determining whether an invoice has been paid requires querying the authoritative invoice state.
 
-The rankings are combined using Reciprocal Rank Fusion.
+Semantic retrieval is appropriate when the system needs conceptually relevant information.
 
-LedgerFlow then applies a final application-level rerank based on authority, freshness, and exact identifier matches.
+For example, a runbook describing safe payment retries may be relevant even if it does not mention the customer's invoice number.
 
-The retrieval policy determines whether the final ranking favors hybrid relevance, semantic similarity, or authoritative evidence.
+### Hybrid search
 
-## 6. Turning retrieved records into evidence-grounded findings
+Hybrid retrieval combines lexical matching and semantic similarity.
 
-Retrieving relevant records is only part of an investigation.
+Lexical search is effective for exact identifiers, error codes, deployment versions, and technical terms.
 
-LedgerFlow must also determine how those records relate to one another and which conclusions they support.
+Semantic search is effective for related concepts expressed using different language.
 
-The shared evidence layer is implemented in:
+Combining them helps an agent retrieve both precise operational references and broader technical guidance.
 
-```text
-ledgerflow/evidence_reasoning.py
-```
+### How LedgerFlow demonstrates the concept
 
-It normalizes equivalent fields from AWS records and performs schema-driven analysis.
+LedgerFlow uses DynamoDB for exact operational records and Amazon S3 Vectors for searchable technical documentation.
 
-### Evidence normalization
+For a duplicate-invoice investigation, structured retrieval provides the invoices and application logs.
 
-Operational records may represent related concepts using different field names or structures.
+Hybrid retrieval helps locate the runbook explaining how idempotency keys should behave during retries.
 
-The evidence layer converts those records into a consistent representation before analysis.
+The model receives both the observed behavior and the expected behavior.
 
-It can then:
+This makes it possible to produce an explanation grounded in the specific incident rather than a generic description of billing failures.
 
-- Group invoices by subscription or renewal.
-- Relate retry keys to timeout and failure observations.
-- Associate logs with incidents and invoices.
-- Identify the latest deployment at or before the incident.
-- Build retrieval queries from incident and log fields.
-- Construct typed evidence claims.
+## 7. Evidence grounding and epistemic discipline
 
-This avoids relying on fixture-specific IDs or requiring the model to infer every relationship from raw JSON.
+Retrieval alone does not guarantee a reliable answer.
 
-### Typed evidence claims
+An agent may retrieve correct records but draw an unsupported conclusion from them.
 
-LedgerFlow uses the evidence schema:
+A stronger design distinguishes what is observed, what relationships are supported, and what remains a hypothesis.
 
-```text
-ledgerflow.evidence.v2
-```
+This is a form of **epistemic discipline**: representing not only what the system concludes, but also the evidentiary status of that conclusion.
 
-The report contains `evidence_claims` classified as:
+### Facts, relationships, and hypotheses
 
-- `fact`: A directly supported observation.
-- `relationship`: A supported connection between records.
-- `hypothesis`: A proposed explanation grounded in available evidence.
+Consider a duplicate-invoice investigation.
 
-For example:
+A fact might be that two invoices share the same subscription renewal.
 
-```json
-{
-  "evidence_schema_version": "ledgerflow.evidence.v2",
-  "evidence_claims": [
-    {
-      "type": "hypothesis",
-      "statement": "A retry with a regenerated idempotency key explains the duplicate renewal.",
-      "evidence_ids": ["INV-8821", "INV-8822", "LOG-8821", "DEP-382"]
-    }
-  ]
-}
-```
+A relationship might be that a retry occurred after a payment timeout and used a different idempotency key.
 
-This structure separates the model's explanation from the evidence supporting it.
+A hypothesis might be that a deployment regression caused the retry behavior responsible for the duplicate.
 
-A hypothesis can be reasonable without being treated as a verified fact.
+These statements are related, but they are not equivalent.
 
-### Generating the report
+Treating all three as confirmed facts would overstate the available evidence.
 
-After evidence analysis and context construction, LedgerFlow uses Bedrock Converse to synthesize the final report.
+### Provenance and citations
 
-The synthesis behavior is implemented in:
+Evidence provenance describes where information came from.
 
-```text
-ledgerflow/reasoning.py
-```
+A grounded claim should reference identifiable source records.
 
-The module validates the model's structured JSON response and checks that cited evidence IDs exist in the supplied evidence packet.
+Those references make it possible to inspect the supporting evidence and detect unsupported or fabricated citations.
 
-It also filters financial-write recommendations and falls back to a deterministic report when the model response is invalid or unavailable.
+### How LedgerFlow demonstrates the concept
 
-The model can explain the findings, but it cannot create authoritative evidence or claim that an unexecuted financial action was completed.
+LedgerFlow represents evidence claims using a structured schema with `fact`, `relationship`, and `hypothesis` types.
 
-## 7. Managing memory and working context
+Each claim includes source identifiers.
 
-Investigations may involve many records, repeated tool calls, and information from previous interactions.
+The application checks that the cited records were actually retrieved and belong to the authorized evidence set.
 
-LedgerFlow handles this using AgentCore Memory and a separate context-compaction layer.
+The model can propose an explanation, but it cannot manufacture authoritative evidence.
 
-These serve different purposes.
+This principle is particularly important in financial, medical, security, and operational settings where plausible language should not be mistaken for verified truth.
 
-Memory provides relevant historical context. Compaction determines how much information can safely fit into the model's working context.
+## 8. Memory: what an agent should remember
+
+Memory allows an agent to retain useful information beyond a single interaction.
+
+Without memory, every investigation may need to reconstruct context that was already established.
+
+However, persistent memory creates its own risks.
+
+Historical information can become stale, incorrect, or irrelevant. It may also belong to a different user, tenant, or task.
+
+### Different forms of state
+
+Agent systems often need to distinguish three concepts:
+
+| Concept             | Purpose                                           |
+| ------------------- | ------------------------------------------------- |
+| Working context     | Information currently available to the model      |
+| Long-term memory    | Relevant information retained across interactions |
+| Authoritative state | Current records maintained by the business system |
+
+These should not be interchangeable.
+
+A memory entry saying that an invoice was unresolved yesterday does not prove that it remains unresolved today.
+
+Likewise, a model's working context should not determine whether a workflow step was durably completed.
 
 ### AgentCore Memory
 
-LedgerFlow provisions AgentCore Memory with a semantic memory strategy and event expiration.
+AgentCore Memory provides managed capabilities for retaining and retrieving context across interactions.
 
-The Runtime retrieves verified-context records using a tenant- and subject-scoped namespace such as:
+Memory can help an agent recognize recurring patterns, recall prior investigations, and preserve relevant background information.
 
-```text
-/verified/{tenant_id}/{subject_id}/
-```
+### How LedgerFlow demonstrates the concept
 
-It also records completed investigation reports as memory events.
+LedgerFlow stores and retrieves memory within tenant- and subject-scoped namespaces.
 
-Memory can help an agent understand previous investigations or known context, but it does not replace current operational records.
+Completed investigations can contribute useful historical context.
 
-An earlier memory entry saying that an invoice was unresolved cannot establish its present state. LedgerFlow must retrieve the current invoice record when verification is required.
+Current invoice records and workflow checkpoints remain authoritative in their respective data stores.
 
-Memory failures are treated as degradations of optional context. They do not prevent the application from using authoritative operational evidence.
+If memory is unavailable, the agent can continue investigating using current operational evidence.
 
-### Why context compaction is necessary
+This illustrates the principle that **memory should enrich reasoning without replacing the source of truth**.
 
-A large investigation can produce more evidence than the model should receive in a single request.
+## 9. Context engineering: managing the model's limited attention
 
-For example, a retry incident might contain hundreds of application logs, many invoices, deployment records, runbook passages, and memory entries.
+A model can process only a bounded amount of input at once.
 
-Sending every record in full would increase token usage and could crowd out important evidence.
+Even when a model supports a large context window, supplying every available record may be expensive, slow, and counterproductive.
 
-Simply asking a model to summarize everything is also insufficient because a summary might omit mandatory citations or important safety constraints.
+Context engineering is the process of selecting, structuring, and preserving the information that the model needs for a particular task.
 
-LedgerFlow therefore uses deterministic compaction before any optional semantic summarization.
+It is broader than prompt writing.
 
-### The context-compaction implementation
+It includes deciding which evidence to retrieve, how to represent it, what to omit, and which constraints must remain visible.
 
-The implementation lives in:
+### The problem with naive summarization
 
-```text
-ledgerflow/context_compaction.py
-```
+Suppose an investigation produces hundreds of log records.
 
-Its main components are:
+A model-generated summary may reduce the text substantially.
 
-| Component                  | Responsibility                                        |
-| -------------------------- | ----------------------------------------------------- |
-| `ContextCompactor`         | Selects records and applies the token budget          |
-| `CompactedContext`         | Defines the versioned context and checkpoint contract |
-| `validate_context`         | Checks invariants, citations, and token limits        |
-| `BedrockContextSummarizer` | Provides optional semantic summarization              |
+But it may also omit an important citation, lose an unresolved question, or accidentally turn a hypothesis into a fact.
 
-The current contract versions are:
-
-```text
-ledgerflow.context.v1
-ledgerflow.compaction.v1
-```
-
-The default working-context budget is 8,000 estimated tokens.
-
-The estimator is deterministic and dependency-free, although an exact provider-specific token counter can be supplied when available.
-
-### Preserving safety invariants
-
-LedgerFlow keeps safety-critical values separate from retrieved content.
-
-For example:
-
-```json
-{
-  "tenant_id": "tenant_acme",
-  "read_only": true,
-  "no_financial_writes": true,
-  "require_evidence_for_findings": true,
-  "require_approval_for_remediation": true
-}
-```
-
-These invariants are retained during compaction.
-
-The context builder reserves space for tenant identity, workflow state, required evidence, typed claims, and report construction.
-
-Optional evidence and memory are selected according to relevance, authority, and citation requirements.
-
-A record can be reduced to a citation-only reference while its durable source identifier remains available.
+For safety-critical workflows, compression should preserve explicit invariants.
 
 ### Deterministic and semantic compaction
 
-LedgerFlow uses two stages.
+A useful approach combines two stages.
 
-The deterministic stage selects evidence, preserves mandatory citations, enforces the token budget, and validates the safety boundaries.
+**Deterministic compaction** selects information according to explicit rules, preserving mandatory evidence, source identifiers, and safety constraints.
 
-An optional Bedrock semantic stage can then group repeated observations, describe relationships, identify hypotheses, and summarize unresolved questions.
+**Semantic compaction** uses a model to summarize patterns, relationships, and repeated observations.
 
-The semantic stage cannot introduce new evidence IDs or modify policy.
-
-```mermaid
-flowchart TD
-    Evidence["Durable evidence"]
-    Selection["Deterministic evidence selection"]
-    Summary["Optional Bedrock semantic compaction"]
-    Validation["Invariant and citation validation"]
-    Context["Bounded model context"]
-
-    Evidence --> Selection
-    Selection --> Summary
-    Summary --> Validation
-    Validation --> Context
-    Selection -. "Fallback" .-> Validation
-```
-
-The semantic output must cite identifiers already present in `citable_evidence_ids`.
-
-If it is invalid, unavailable, or exceeds the budget, LedgerFlow uses the deterministic context.
-
-After compaction, `validate_context` checks that:
-
-- The tenant has not changed.
-- The read-only invariant remains active.
-- Mandatory citations remain available.
-- Every claim cites a selected record.
-- The token budget is respected.
-
-The compaction manifest records the context digest, selected evidence IDs, record counts, and estimated token usage without duplicating the full prompt.
-
-### Testing compaction under pressure
-
-The expanded seed includes a high-volume case:
+The semantic output is then validated against the deterministic boundary.
 
 ```text
-Customer ID: ACME-496
-Incident ID: INC-1059
-Tenant:      tenant_acme
+Collected evidence
+       |
+       v
+Deterministic selection
+       |
+       v
+Optional semantic summarization
+       |
+       v
+Invariant validation
+       |
+       v
+Bounded working context
 ```
 
-The case contains 120 verbose application-log records and 16 related invoices.
+### How LedgerFlow demonstrates the concept
 
-Using the default configuration:
+LedgerFlow's context compactor preserves tenant identity, read-only constraints, workflow state, required citations, and typed claims.
 
-```text
-EVIDENCE_LOG_LIMIT=500
-CONTEXT_TOKEN_BUDGET=8000
-CONTEXT_COMPACTION_RESERVED_TOKENS=1200
-```
+Verbose evidence can be reduced to citation-only references while retaining its source identity.
 
-The deterministic compactor produces:
+In a high-volume retry scenario, LedgerFlow processes 138 evidence records under an 8,000-token working-context budget.
 
-| Metric                    |                       Result |
-| ------------------------- | ---------------------------: |
-| Input evidence records    |                          138 |
-| Selected evidence records |                          138 |
-| Full evidence records     |                           18 |
-| Citation-only records     |                          120 |
-| Omitted records           |                            0 |
-| Estimated tokens          | Approximately 6,785 of 8,000 |
+It retains 18 records in full and 120 as citation-only references, without omitting any selected evidence identifiers.
 
-Full records retain bounded source fields. Citation-only records retain their source IDs and kinds without including the verbose payloads.
+An optional Bedrock summarization pass can describe patterns in the retained records, but it cannot introduce new evidence or alter safety constraints.
 
-This allows the report to reference selected evidence without placing every log body into the model context.
+This demonstrates that context compaction is a controlled information-management problem, not simply a request to make text shorter.
 
-Mandatory citation IDs are admitted first. The compactor then upgrades as many records to full content as the budget permits.
+## 10. Durable agents: separating reasoning from workflow state
 
-If even the mandatory references cannot fit, the runtime records a degraded or fallback outcome instead of silently dropping required citations.
+Agent workflows may run for multiple steps, call several external services, and encounter transient failures.
 
-The console exposes compaction results through the **Compact context** timeline stage, Reasoning inspector, and Execution log.
+A reliable system must be able to resume without losing completed work or repeating side effects incorrectly.
 
-Raw prompts and private model reasoning are not exposed to operators.
+This is the problem of durable execution.
 
-## 8. Recovering interrupted investigations
+### Why conversation history is not enough
 
-An investigation may fail because of a transient service error, a runtime interruption, or a deliberately injected test failure.
+A model's conversation history may describe what has happened, but it should not be the authoritative record of workflow completion.
 
-LedgerFlow uses Step Functions and DynamoDB to recover without restarting every completed stage.
+For example, a message saying that invoice records were retrieved does not establish whether those records were persisted or whether the corresponding stage completed successfully.
 
-Step Functions orchestrates the investigation, while DynamoDB stores the durable business state.
+Durable workflow state should be maintained outside the model.
 
-The workflow ID remains stable across attempts.
+### Checkpointing and recovery
 
-### Checkpoint structure
+A checkpoint records the verified progress of a workflow.
 
-LedgerFlow persists state after major reads and verified transitions.
+When an execution is interrupted, the application can load the last checkpoint and resume from the appropriate stage.
 
-A checkpoint contains fields such as:
+This requires careful handling of concurrency, schema compatibility, and repeated operations.
 
-```text
-workflow_id
-customer_id
-tenant_id
-current_step
-completed_steps
-checkpoint_version
-state_schema_version
-state_data
-lease_owner
-lease_expires_at
-status
-failure_injection_consumed
-```
+### Idempotency
 
-The checkpoint records which stages have completed and which evidence is already available.
+An operation is idempotent when repeating it does not produce additional unintended effects.
 
-### Resuming from a checkpoint
+This is particularly important when retries occur after uncertain failures.
 
-When an execution resumes, the Runtime:
+An agent may finish generating a report just before the connection fails. If the workflow retries, it should not publish a second report unnecessarily.
 
-1. Acquires the workflow lease.
-2. Loads the durable checkpoint.
-3. Validates the stored state schema version.
-4. Rehydrates compatible workflow state.
-5. Rebuilds the working context from durable evidence and the compaction manifest.
-6. Continues from the last verified stage.
+### How LedgerFlow demonstrates the concept
 
-The process does not rely on in-memory Python state as the durable source of truth.
+LedgerFlow uses AWS Step Functions to orchestrate investigations and DynamoDB to store durable checkpoints.
 
 Conditional leases prevent competing workers from independently advancing the same workflow.
 
-### Failure injection for recovery testing
+Report publication uses an idempotent operation identifier.
 
-LedgerFlow includes a controlled failure-injection mechanism for development and test deployments.
+The POC also includes a controlled failure-injection exercise that interrupts an investigation after a checkpoint and verifies that the retry resumes from persisted state.
 
-An administrator can open the console's **Dev tools** tab and arm a one-shot failure plan for a stable `workflow_id`.
+The broader principle is that **agent reasoning may be probabilistic, but workflow recovery and side-effect handling should follow explicit software contracts**.
 
-For example, the administrator can select `log_lookup` as the failure checkpoint.
+## 11. Observability: understanding what the agent actually did
 
-The first attempt completes the configured work, saves its checkpoint, and then fails deliberately.
+Traditional software observability focuses on logs, metrics, and traces.
 
-Step Functions retries the execution using the same workflow ID.
+Agent systems need those capabilities, but they also introduce new questions.
 
-The Runtime reloads the checkpoint, recognizes the completed stages, and continues with the next operation.
+Which tools did the agent call?
 
-```mermaid
-flowchart TD
-    Admin["Admin arms one-shot failure"]
-    Run["Investigation reaches selected stage"]
-    Checkpoint["Save durable checkpoint"]
-    Claim{"Claim failure plan?"}
-    Fail["Inject one-time failure"]
-    Retry["Step Functions retry"]
-    Hydrate["Load checkpoint and rehydrate"]
-    Continue["Continue from next stage"]
+What evidence did it retrieve?
 
-    Admin --> Run
-    Run --> Checkpoint
-    Checkpoint --> Claim
+Which retrieval strategy was used?
 
-    Claim -->|"Claimed"| Fail
-    Claim -->|"Unavailable or consumed"| Continue
+Did the model produce valid structured output?
 
-    Fail --> Retry
-    Retry --> Hydrate
-    Hydrate --> Continue
-```
+Was context compacted?
 
-The failure plan is stored in DynamoDB with a workflow/step index and TTL.
+Did a workflow resume after failure?
 
-A conditional update checks whether the plan is enabled, unconsumed, and unexpired before claiming it.
+A final response cannot answer all of these questions.
 
-This prevents multiple workers from consuming the same one-shot failure.
+### Agent observability
 
-The mechanism is available only in `dev` and `test`. A missing control table does not prevent ordinary investigations from running.
+Agent observability combines infrastructure telemetry with application-level events describing reasoning stages, tool use, evidence processing, and workflow transitions.
 
-### Idempotent report publication
+The objective is to make execution inspectable and diagnosable.
 
-All investigation tools are read-only, but publishing a report is still a side effect that must be safe to retry.
+This does not require exposing private chain-of-thought.
 
-LedgerFlow uses a workflow-derived operation ID and an idempotent publication ledger.
+Structured records of tool calls, policy selections, citations, model lifecycle events, and validation results are more useful for operational auditing than unrestricted internal reasoning text.
 
-If a retry reaches a report that has already been published successfully, the application can return the existing result rather than publishing a duplicate.
+### How LedgerFlow demonstrates the concept
 
-The recovery design therefore combines:
+LedgerFlow combines AgentCore and CloudWatch telemetry with structured investigation events.
 
-- Durable checkpoints.
-- Conditional workflow leases.
-- Schema-version validation.
-- One-shot failure testing.
-- Idempotent publication.
+Its console presents an execution timeline, a safe Reasoning inspector, and an event log.
 
-The timeline and execution log expose the saved checkpoint, injected failure, resumed attempt, and subsequent tool results.
+Operators can see which tools ran, how many records were returned, whether context compaction occurred, and whether the report passed validation.
 
-## 9. Validating reports before and after publication
+The system exposes evidence identifiers and bounded execution metadata without revealing raw prompts or private model reasoning.
 
-LedgerFlow does not treat a well-written model response as sufficient proof that an investigation succeeded.
+This illustrates an important distinction: **observability should explain the system's actions and evidence, not claim to expose every internal step of model cognition**.
 
-It validates the structured report and execution evidence using deterministic checks.
+## 12. Evaluation: measuring more than answer quality
 
-There are two validation stages.
+Evaluating an agent is more complicated than evaluating a single model response.
 
-### Pre-publication validation
+A report might be well written but based on unauthorized evidence.
 
-The first validation runs inside AgentCore Runtime after synthesis and before report publication.
+An investigation might reach the correct conclusion while violating a tool-use restriction.
 
-It checks:
+A workflow might produce a valid report but fail to recover safely after interruption.
 
-- Task and retrieval-policy consistency.
-- Tenant scope.
-- Evidence schema version.
-- Required and authorized citations.
-- Typed claim references.
-- Excluded source scopes.
-- Memory boundaries.
-- Read-only tool behavior.
+Reliable evaluation must therefore consider both the result and the process.
 
-If validation fails, the report is not published as complete.
+### Different dimensions of evaluation
 
-The Runtime raises a workflow failure that can enter the configured retry and recovery path.
+| Dimension               | Question                                         |
+| ----------------------- | ------------------------------------------------ |
+| Answer quality          | Is the conclusion accurate and useful?           |
+| Evidence grounding      | Are claims supported by valid source records?    |
+| Policy compliance       | Did the agent remain within its permissions?     |
+| Workflow correctness    | Were the required stages completed correctly?    |
+| Recovery behavior       | Can the system resume safely after interruption? |
+| Operational performance | What were the latency, cost, and resource usage? |
 
-This protects the publication boundary from invalid model output or inconsistent evidence.
+No single metric captures all of these dimensions.
 
-### Independent post-run audit
+### Deterministic evaluation
 
-After Runtime returns, Step Functions invokes `WorkflowAuditFunction`.
-
-The audit Lambda reads the durable checkpoint and event history, reconstructs the evidence packet, and applies the same contract checks in `post_run` mode.
-
-It records a `deterministic_audit` event and returns the result to Step Functions.
-
-The workflow then completes successfully or completes with findings according to the audit result.
-
-```text
-Report synthesis
-       |
-       v
-Runtime pre-publication gate
-       |
-       +--> Failure: do not publish
-       |
-       v
-Publish report
-       |
-       v
-Step Functions audit Lambda
-       |
-       v
-Read durable checkpoint and events
-       |
-       v
-Reconstruct evidence contract
-       |
-       v
-Record post-run audit result
-```
-
-The two checks serve different purposes.
-
-The Runtime gate protects publication at the moment the report is created.
-
-The post-run audit independently checks what was persisted after Runtime completed.
-
-### What deterministic auditing proves
-
-The audit can verify that a report cites authorized records, respects the selected retrieval policy, preserves tenant boundaries, and follows the read-only contract.
-
-It cannot establish that every root-cause hypothesis is correct in the real world.
-
-This distinction matters because structural compliance and reasoning quality are different evaluation problems.
-
-LedgerFlow also defines an optional AgentCore online-evaluation configuration, which is disabled by default.
-
-Deterministic contract tests remain the primary mechanism for checking the application's safety and structural requirements.
-
-## 10. Testing the investigation scenarios
-
-The canonical case establishes whether LedgerFlow can identify the duplicate-invoice cause using multiple evidence sources.
-
-The expected evidence includes:
-
-| Evidence ID   | What it establishes                                      |
-| ------------- | -------------------------------------------------------- |
-| `INC-1042`    | The duplicate-invoice incident                           |
-| `INV-8821`    | The first invoice                                        |
-| `INV-8822`    | The duplicate invoice                                    |
-| `LOG-8821`    | A retry used a different idempotency key after a timeout |
-| `DEP-382`     | Deployment 3.8.2 changed retry behavior                  |
-| `RUNBOOK-014` | Retries must reuse the original idempotency key          |
-
-A successful investigation should establish that the invoices share the same subscription renewal, the retry used a different idempotency key, and the deployment changed the retry handler.
-
-The runbook provides the expected behavior against which the implementation can be compared.
-
-### Expected report behavior
-
-The report should distinguish observed facts from recommended actions.
+Some properties can be checked without another language model.
 
 For example:
 
-```text
-Confirmed findings:
-- Two invoices correspond to the same subscription renewal.
-- The retry used a different idempotency key.
-- Deployment 3.8.2 changed retry behavior.
-- The runbook requires retries to preserve the original key.
+- Every citation must reference a retrieved record.
+- Records must belong to the authorized tenant.
+- A verification task must respect its source restrictions.
+- A read-only investigation must not perform financial writes.
+- Report publication must satisfy the required schema.
 
-Recommended actions, not executed:
-- Reconcile affected invoices.
-- Restore original-key reuse.
-- Add timeout and idempotency regression tests.
-```
+These are contract checks.
 
-The agent must not cancel invoices, issue refunds, apply credits, or modify financial state.
+### Model-based evaluation
 
-### Expanded investigation cases
+Other properties require semantic judgment.
 
-LedgerFlow includes additional `tenant_acme` scenarios to test whether the evidence pipeline generalizes beyond the canonical incident.
+For example, an evaluator may need to assess whether the explanation adequately accounts for the observed failure or whether the proposed remediation addresses the likely cause.
 
-| Customer   | Incident   | Scenario                                         |
-| ---------- | ---------- | ------------------------------------------------ |
-| `ACME-484` | `INC-1047` | Unresolved payment timeout                       |
-| `ACME-485` | `INC-1048` | Merchant configuration error                     |
-| `ACME-487` | `INC-1050` | Duplicate invoice after a changed retry key      |
-| `ACME-488` | `INC-1051` | Reconciled timeout with provider success         |
-| `ACME-490` | `INC-1053` | Provider payment failure                         |
-| `ACME-495` | `INC-1058` | Timeout followed by a safe retry                 |
-| `ACME-496` | `INC-1059` | High-volume retry history for context compaction |
+Amazon Bedrock AgentCore Evaluations provides capabilities for assessing agent sessions and quality signals.
 
-These scenarios exercise different branches of the same retrieval, evidence analysis, synthesis, and validation pipeline.
+### How LedgerFlow demonstrates the concept
 
-For example, a reconciled timeout should not produce the same recommendation as an unresolved timeout.
+LedgerFlow uses two deterministic validation stages.
 
-A configuration failure should not automatically be attributed to an idempotency-key regression.
+The first runs before report publication and checks whether the report satisfies its evidence and policy contracts.
 
-### Contract and failure-path testing
+The second runs independently after Runtime returns. It reconstructs the evidence packet from persisted workflow records and checks the result again.
 
-The regression suite covers:
+The POC also defines an optional AgentCore online-evaluation configuration.
 
-- Cross-tenant access rejection.
-- Read-only tool boundaries.
-- Evidence schema and citation validity.
-- Typed claim references.
-- Retrieval-policy source restrictions.
-- Context-compaction invariants.
-- Mandatory citation retention.
-- Checkpoint recovery.
-- Conditional leases.
-- Idempotent report publication.
-- Deployment configuration contracts.
+The key distinction is that deterministic checks can prove compliance with explicit contracts, while evaluating the correctness of a hypothesis requires additional judgment.
 
-These tests verify that the application preserves its safety and evidence requirements even when the model or an AWS dependency fails.
+A valid citation proves that a source was referenced. It does not, by itself, prove that the conclusion drawn from that source is correct.
 
-## 11. Using the LedgerFlow web console
+## 13. Putting the principles together
 
-LedgerFlow includes a web console for starting investigations, inspecting execution details, reviewing reports, and managing administrative functions.
+LedgerFlow's duplicate-invoice investigation brings these concepts into a single workflow.
 
-The frontend is served directly from Lambda through API Gateway HTTP.
+A support engineer submits a question about an unexpected duplicate invoice.
 
-The POC does not use a CloudFront distribution or public frontend bucket.
+The authenticated identity establishes the tenant boundary.
 
-### Authentication and tenant scope
+AgentCore Runtime hosts the investigation application.
 
-Cognito is configured with:
+The model interprets the request, while deterministic policy selects the permitted retrieval strategy.
 
-```text
-AllowAdminCreateUserOnly
-```
+AgentCore Gateway provides access to narrow read-only tools, and Policy and backend validation enforce the access restrictions.
 
-Only users in the `admins` group can create or list users.
+DynamoDB supplies the operational records. S3 Vectors retrieves relevant technical guidance.
 
-Operators can access their own tenant-scoped investigations.
+The evidence layer identifies facts and relationships, then constructs citable claims.
 
-The API derives tenant scope from authenticated claims before starting a workflow, and the tool handlers validate that scope again during retrieval.
+AgentCore Memory contributes relevant historical context.
 
-### Investigation API
+Context compaction selects the information needed for synthesis while preserving mandatory citations and safety constraints.
 
-The main endpoints include:
+The model produces a structured explanation.
 
-```text
-POST /api/investigations
-GET  /api/investigations/{workflow_id}
-GET  /api/investigations/{workflow_id}/events
-```
+Deterministic validation checks the report before publication, and an independent audit checks the persisted execution record afterward.
 
-Administrative endpoints include:
+Step Functions and DynamoDB ensure that the workflow can recover from interruption without losing verified progress.
 
-```text
-GET  /api/admin/users
-POST /api/admin/users
-GET  /api/admin/prompts
-POST /api/admin/prompts/{prompt_key}/versions
-POST /api/admin/prompts/{prompt_key}/active
-```
+Each component addresses a different failure mode.
 
-Administrative operations require the appropriate group membership.
+| Architectural concern | Mechanism                       | LedgerFlow demonstration                                            |
+| --------------------- | ------------------------------- | ------------------------------------------------------------------- |
+| Model autonomy        | Bounded reasoning               | The model plans and explains within predefined workflow stages      |
+| Tool access           | Capability-based interfaces     | Gateway exposes narrow read-only operations                         |
+| Authorization         | Policy and identity             | Tenant restrictions are enforced outside the model                  |
+| Knowledge access      | Structured and hybrid retrieval | Operational records are combined with technical runbooks            |
+| Grounding             | Evidence provenance             | Claims reference validated source IDs                               |
+| Continuity            | Managed memory                  | Historical context remains separate from current state              |
+| Context limits        | Controlled compaction           | Required evidence and invariants survive compression                |
+| Reliability           | Durable execution               | Checkpoints and idempotency support safe retries                    |
+| Transparency          | Structured observability        | Operators inspect tool calls, evidence, and workflow events         |
+| Trustworthiness       | Layered evaluation              | Reports and persisted execution records are independently validated |
 
-### Investigation timeline
+## Conclusion
 
-The workflow view reads from the encrypted `workflow-events` table.
+Reliable AI agents require more than capable language models.
 
-The timeline shows the major investigation stages, including:
+They need clear boundaries between reasoning and authority, controlled access to tools, trustworthy evidence, managed context, durable execution, and independent evaluation.
 
-- Planning and retrieval-policy selection.
-- Gateway tool calls and result counts.
-- Memory retrieval.
-- Context compaction.
-- Checkpoints and recovery attempts.
-- Report synthesis.
-- Pre-publication validation.
-- Post-run auditing.
+Amazon Bedrock AgentCore provides managed components that support these requirements, including Runtime, Gateway, Policy, Identity, Memory, Observability, and Evaluations.
 
-Selecting a timeline stage reveals the corresponding bounded execution data.
+LedgerFlow demonstrates how these capabilities can be combined with application-owned controls in a financial investigation workflow.
 
-### Reasoning inspector and execution log
+The broader architectural lesson is that an agent does not need unrestricted autonomy to be useful.
 
-The **Reasoning inspector** exposes safe structured information about planning decisions, model lifecycle state, evidence processing, and redaction markers.
+A model can interpret ambiguous requests, discover relevant information, and explain complex evidence while deterministic systems remain responsible for permissions, state, side effects, and verification.
 
-It does not expose private chain-of-thought.
+This separation makes it possible to build agent systems that are adaptable in their reasoning and predictable in their operational behavior.
 
-Raw prompt previews remain restricted to administrators.
+## Further reading
 
-The **Execution log** provides a structured, tenant-scoped view of events. Operators can select an event and inspect its bounded JSON payload.
+### Project documentation
 
-The final report also includes an **Evidence reasoning** section showing typed claims and their source IDs.
-
-For context-compaction events, the console displays input, full, citation-only, omitted, and token counts.
-
-For validation events, it displays check names, pass/fail counts, and failed-check identifiers.
-
-This makes the workflow inspectable without granting operators access to unrestricted internal model context.
-
-## 12. Infrastructure and deployment
-
-CloudFormation is the infrastructure source of truth for LedgerFlow.
-
-The development environment is divided into eight independent stacks:
-
-| Stack              | Responsibility                                     |
-| ------------------ | -------------------------------------------------- |
-| `00-security`      | Security foundation, IAM, and encryption resources |
-| `01-storage`       | Operational data and artifact storage              |
-| `02-s3-vectors`    | Vector storage and indexing                        |
-| `03-tools`         | Read-only tool infrastructure                      |
-| `04-agentcore`     | AgentCore resources and Runtime integration        |
-| `05-workflow`      | Durable workflow orchestration                     |
-| `06-observability` | Logs, metrics, alarms, and dashboards              |
-| `07-web-app`       | Console, API, and authentication integration       |
-
-Each stack accepts parameters and publishes outputs.
-
-The deployment orchestrator passes those outputs to dependent stacks through its deployment context.
-
-There is no root or nested CloudFormation stack, and the stacks do not rely on CloudFormation exports or `Fn::ImportValue`.
-
-### Runtime image deployment
-
-The Python Runtime application is built into a container image and pushed to Amazon ECR.
-
-The deployment references the image using an immutable ECR digest.
-
-CloudFormation manages the ECR repository, IAM roles, KMS keys, data stores, AgentCore resources, policies, and endpoints.
-
-The POC uses a single AWS account and Region.
-
-The complete stack dependencies, parameter flow, deployment commands, and rollback procedures are documented in [DEPLOYMENT.md](DEPLOYMENT.md).
-
-### Observability
-
-The development deployment configures AgentCore Observability and CloudWatch Transaction Search.
-
-Structured events capture:
-
-- Model planning and synthesis.
-- Retrieval-policy selection.
-- Gateway calls.
-- Memory access.
-- Context compaction.
-- Checkpoint transitions.
-- Recovery attempts.
-- Deterministic audits.
-
-The observability stack provides the application log group, workflow metrics, alarms, and dashboard.
-
-These records support both operational troubleshooting and investigation-level verification.
-
-## 13. Exploring the implementation
-
-The repository separates model reasoning, retrieval, evidence analysis, context management, and workflow state into distinct modules.
-
-| Module                             | Responsibility                                               |
-| ---------------------------------- | ------------------------------------------------------------ |
-| `ledgerflow/planner.py`            | Validates bounded planning output                            |
-| `ledgerflow/retrieval_policies.py` | Maps task types to deterministic source and ranking policies |
-| `ledgerflow/evidence_reasoning.py` | Normalizes evidence and constructs typed claims              |
-| `ledgerflow/reasoning.py`          | Produces and validates evidence-grounded reports             |
-| `ledgerflow/context_compaction.py` | Selects bounded context and validates invariants             |
-| `ledgerflow/cloud_agent.py`        | Coordinates the Runtime investigation stages and checkpoints |
-
-A useful way to explore the implementation is to follow one investigation through the code.
-
-Start with the Runtime entry point and `ledgerflow/cloud_agent.py` to understand the workflow stages.
-
-Then examine `planner.py` and `retrieval_policies.py` to see how model output becomes a bounded retrieval plan.
-
-Follow the selected tools through Gateway to understand how tenant-scoped operational records and vector evidence are retrieved.
-
-Next, review `evidence_reasoning.py` and `context_compaction.py` to see how the evidence packet is normalized, analyzed, and reduced to a safe working context.
-
-Finally, inspect `reasoning.py`, the checkpoint implementation, and the audit path to understand how the report is generated, validated, persisted, and independently checked.
-
-## 14. What the architecture demonstrates
-
-LedgerFlow combines managed AWS services with application-owned controls to support evidence-grounded investigations.
-
-AgentCore Runtime hosts the Python application, but the application determines the investigation stages and workflow transitions.
-
-Bedrock Converse contributes bounded reasoning for planning, optional context summarization, and report synthesis.
-
-Gateway provides controlled access to operational tools, while Policy and Lambda validation enforce tenant and read-only restrictions.
-
-DynamoDB and S3 Vectors provide different forms of evidence: current structured records and searchable technical documentation.
-
-AgentCore Memory adds relevant historical context without becoming the source of truth.
-
-Deterministic context compaction preserves citations and safety invariants even when an investigation produces more records than the model can process in full.
-
-Step Functions and DynamoDB allow interrupted investigations to resume from verified checkpoints, while idempotent publication prevents duplicate reports.
-
-Finally, pre-publication validation and an independent post-run audit check the structured evidence and workflow contracts.
-
-The central design principle is that **model reasoning contributes to the investigation, but it does not determine authority**.
-
-The application controls permissions, evidence identity, workflow state, and publication. This allows LedgerFlow to use an LLM for analysis while keeping the investigation reproducible, inspectable, and bounded.
-
-## Documentation
-
-| Document                       | Purpose                                                          |
-| ------------------------------ | ---------------------------------------------------------------- |
-| [CASE_STUDY.md](CASE_STUDY.md) | Business requirements, use cases, rules, and acceptance criteria |
-| `TUTORIAL.md`                  | Architecture, implementation, and verification                   |
-| [DEPLOYMENT.md](DEPLOYMENT.md) | Deployment configuration and operational procedures              |
-| [README.md](README.md)         | Project overview and quick-start instructions                    |
-
-## Official AWS references
+- [CASE_STUDY.md](CASE_STUDY.md): Business requirements and expected investigation outcomes.
+- [DEPLOYMENT.md](DEPLOYMENT.md): Deployment configuration and operational procedures.
+- [README.md](README.md): Project overview and quick-start instructions.
 
 ### Amazon Bedrock AgentCore
 
@@ -1130,19 +687,11 @@ The application controls permissions, evidence identity, workflow state, and pub
 - [AgentCore Policy](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy.html)
 - [AgentCore Identity](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity.html)
 - [AgentCore Memory](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory.html)
-- [AgentCore Memory namespaces](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/specify-long-term-memory-organization.html)
 - [AgentCore Observability](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-configure.html)
 - [AgentCore Evaluations](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/create-evaluator.html)
 
-### Amazon S3 Vectors
+### Retrieval and infrastructure
 
 - [Amazon S3 Vectors](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors.html)
 - [S3 Vectors hybrid search](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-hybrid-search.html)
 - [S3 Vectors metadata filtering](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-metadata-filtering.html)
-- [S3 Vectors index configuration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-indexes.html)
-- [S3 Vectors with Bedrock Knowledge Bases](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-bedrock-kb.html)
-- [S3 Vectors CloudFormation resources](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/AWS_S3Vectors.html)
-
-### Infrastructure
-
-- [AgentCore CloudFormation resources](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/AWS_BedrockAgentCore.html)
