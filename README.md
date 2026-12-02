@@ -1,121 +1,154 @@
 # LedgerFlow Incident Response Agent
 
-An AWS-deployed AI agent for investigating financial incidents using tenant-scoped evidence, durable workflows, and auditable reports.
+LedgerFlow is an AWS-deployed AI agent for investigating financial incidents.
+It combines model reasoning with tenant-scoped retrieval, durable workflows,
+and evidence-grounded reports.
 
-Built as a deployable proof of concept for [`CASE_STUDY.md`](CASE_STUDY.md), LedgerFlow investigates duplicate invoices, payment failures, timeouts, and configuration errors. The canonical walkthrough uses the synthetic `ACME-482` incident.
+The project is designed as a tutorial. A useful way to understand it is to
+follow one question from request to report:
 
-## AI Assistance
+> Why did a customer receive duplicate invoices after a deployment?
 
-This case study and its implementation were created with substantial assistance from AI. AI generated much of the code and helped develop the accompanying materials, while I directed the architecture, made the design decisions, and reviewed the results. This project is intended as a tutorial.
+The agent retrieves invoices, logs, deployment history, and technical
+documentation; relates those records; and produces a cited report. The model
+plans and synthesizes. Application code enforces authorization, tenant
+boundaries, evidence validation, workflow state, and read-only tool access.
 
-## Features
-
-- AgentCore Runtime, Gateway, and Memory for agent execution, authorized read-only tools, and tenant-isolated context.
-- Hybrid retrieval using S3 Vectors, Titan embeddings, BM25, and reciprocal-rank fusion.
-- Evidence-grounded reasoning with typed claims, source citations, and deterministic validation.
-- Durable execution using Step Functions, DynamoDB checkpoints, workflow leases, and idempotent report publication.
-- Versioned prompts managed through Amazon Bedrock Prompt Management.
-- Operator console with investigation timelines, reasoning summaries, audit results, and reports.
-- Recovery testing through admin-only failure injection and checkpoint-based retries.
-
-The model handles investigation planning and report synthesis. Authorization, retrieval boundaries, evidence validation, and workflow state remain deterministic. No financial-write tools are exposed.
-
-## Architecture
+## The architecture in one view
 
 ```mermaid
-flowchart TD
-    UI["Web Console / API"] --> SFN["Step Functions"]
-    SFN --> RT["AgentCore Runtime"]
-    RT <--> MEM["AgentCore Memory"]
-    RT --> GW["AgentCore Gateway"]
-    GW --> TOOLS["Tenant-Scoped Lambda Tools"]
-    TOOLS --> DB["DynamoDB"]
-    TOOLS --> VEC["S3 Vectors"]
-    RT --> STATE["DynamoDB Checkpoints"]
-    RT --> REPORT["S3 Reports"]
-    RT --> PM["Bedrock Prompt Management"]
-    RT --> CW["CloudWatch"]
+flowchart TB
+    User["Support engineer"] --> Console["Cognito web console"]
+    Console --> Workflow["Step Functions"]
+    Workflow --> Runtime["AgentCore Runtime"]
+    Runtime --> Prompts["Bedrock Prompt Management"]
+    Runtime <--> Memory["AgentCore Memory"]
+    Runtime --> Gateway["AgentCore Gateway"]
+    Gateway --> Tools["Read-only Lambda tools"]
+    Tools --> Records["DynamoDB records"]
+    Tools --> Vectors["S3 Vectors hybrid search"]
+    Runtime --> Checkpoints["DynamoDB checkpoints"]
+    Runtime --> Reports["S3 reports"]
+    Runtime -.-> Observability["CloudWatch / AgentCore observability"]
 ```
 
-Infrastructure is provisioned through eight independent CloudFormation stacks using AWS SAM.
+The system uses eight independent CloudFormation stacks deployed through AWS
+SAM. Stack dependencies and lifecycle actions are declared in
+[`cloudformation/deployment.yaml`](cloudformation/deployment.yaml). Outputs
+from completed stacks are saved in a deployment context and resolved into
+parameters for later stacks.
 
-## Deployment
+## What to learn from the implementation
 
-Prerequisites: Python 3.12+, AWS CLI, AWS SAM CLI, Docker with Linux/arm64 Buildx support, and boto3.
+The repository demonstrates several design decisions for production-oriented
+agents:
 
-Configure AWS credentials and Region using standard environment variables.
+- **Bounded autonomy:** the model can investigate and explain, while tools and
+  permissions remain controlled by application code and Gateway policy.
+- **Hybrid retrieval:** structured records and semantic documentation are
+  searched together using vector and BM25 retrieval.
+- **Evidence grounding:** findings carry typed claims and source references so
+  reports can be checked against the authorized evidence packet.
+- **Durable execution:** Step Functions, DynamoDB checkpoints, leases, and
+  operation records allow interrupted investigations to resume.
+- **Prompt versioning:** planning, synthesis, and context-compaction prompts
+  are managed as immutable runtime versions.
+- **Read-only operations:** the deployed tool interface does not expose invoice,
+  payment, or other financial mutations.
 
-Validate and preview the deployment without creating resources:
+For the full conceptual walkthrough, see [`TUTORIAL.md`](TUTORIAL.md).
+
+## Prerequisites
+
+- Python 3.12 or later.
+- `boto3`, AWS CLI, and AWS SAM CLI.
+- Docker with Buildx and support for the configured image platform.
+- AWS credentials with permission to deploy the required resources.
+- Access to the AWS services and models used by the deployment, including
+  Bedrock, AgentCore, and S3 Vectors.
+
+The deployment uses the standard AWS credential chain and does not select an
+AWS profile for you. Check the target account and Region first:
+
+```bash
+aws sts get-caller-identity
+aws configure get region
+```
+
+## Deploy the tutorial environment
+
+Install the deployment dependency if needed:
+
+```bash
+python3 -m pip install --user boto3
+```
+
+Validate the repository and resolve a deployment plan without changing AWS
+resources:
 
 ```bash
 python3 cloudformation/validate.py
 python3 cloudformation/deploy.py --environment dev --plan
 ```
 
-Deploy the complete AWS environment:
+Deploy the environment:
 
 ```bash
-python3 -m pip install --user boto3
-BOOTSTRAP_ADMIN_EMAIL=admin@example.com ./deploy-all.sh --environment dev
+BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+  ./deploy-all.sh --environment dev --region us-east-1
 ```
 
-The script builds the Runtime container, deploys all eight stacks, loads synthetic investigation data, and prints the Cognito-protected console URL.
+The orchestrator runs tests and infrastructure validation, checks AWS
+identity, builds and pushes the runtime image, loads synthetic data, deploys
+the stacks through SAM, and prints the console URL. The bootstrap email is
+used for the initial administrator invite and is optional afterward.
 
-See [`DEPLOYMENT.md`](DEPLOYMENT.md) for deployment configuration, stack dependencies, and manual procedures.
+For update, recovery, teardown, and environment-specific procedures, see
+[`DEPLOYMENT.md`](DEPLOYMENT.md). For the deployment design and manifest model,
+see [`CODE_DEPLOYMENT.md`](CODE_DEPLOYMENT.md).
 
-## Demo and Recovery Testing
+## Follow one investigation
 
-The deployment includes synthetic tenant-scoped incidents covering duplicate invoices, payment failures, timeouts, and configuration errors.
+After deployment, open the printed console URL and sign in through Cognito.
+Self-service account creation is disabled.
 
-- `ACME-482`: Canonical duplicate-invoice investigation.
-- `ACME-487`: Duplicate invoice caused by a changed retry key.
-- `ACME-496`: Large evidence set for context-compaction testing.
-
-In dev and test, administrators can use the console’s Dev tools tab to inject a one-shot failure after a checkpoint. Step Functions retries the workflow, completed stages are skipped, and report publication remains idempotent.
-
-## Using the Web Console
-
-### Sign in
-
-Open the deployed console URL and sign in with an administrator-provisioned account. The console uses Cognito for access control; self-service account creation is disabled.
-
-![LedgerFlow console sign-in](images/control-room-sign-in.png)
-
-### Start an investigation
-
-In the **Investigation** tab, enter the customer ID and tenant, add an incident ID if available, choose the task type, and describe the investigation request. The workflow ID is optional and is mainly used for administrator recovery testing. Select **Run investigation** to start the read-only workflow.
+In **Investigation**, enter a customer ID and tenant, optionally add an
+incident ID, select a task type, and describe the question. Select **Run
+investigation**.
 
 ![Investigation workspace](images/investigation-workspace.png)
 
-### Follow the evidence
-
-The active run timeline shows each investigation stage and its status. Select a stage to inspect the tool calls and returned data. The invoice example shows the `get_customer_invoices` operation and a preview of its results.
+The workflow records each stage. Select a stage to inspect its tool calls and
+returned evidence, then review the completed report for its summary, timeline,
+recommendations, unresolved questions, and citations.
 
 ![Invoice tool evidence trace](images/invoice-tool-evidence-trace.png)
 
-After completion, the evidence-grounded report includes an executive summary, root cause, timeline, recommended actions, unresolved questions, and linked evidence. The pre-publication validation panel reports whether deterministic checks passed.
-
 ![Evidence-grounded report](images/evidence-grounded-report.png)
 
-### Manage runtime prompts
-
-Administrators can open **Prompt library** to review prompts used by investigation stages, including planning, report synthesis, and context compaction. Each stage shows its Bedrock draft and the immutable version selected for runtime use.
+Administrators can review the prompts used by planning, synthesis, and context
+compaction in **Prompt library**. Editing a draft does not change runtime
+behavior. Create an immutable version and assign it to a runtime stage before
+using the change. Keep `{{input}}` in a runtime prompt's user template.
 
 ![Planning prompt](images/prompt-library-planning-stage.png)
 
-![Report synthesis prompt](images/prompt-library-report-synthesis-stage.png)
+## Test recovery
 
-![Context compaction prompt](images/prompt-library-context-compaction-stage.png)
-
-Saving a draft changes the Bedrock draft. To use that change in investigations, create an immutable version and select it for the runtime stage. A standalone prompt draft is unassigned and has no effect on investigations until a version is assigned to a runtime stage. Keep `{{input}}` in a runtime prompt's user template so investigation data reaches the model.
-
-### Test checkpoint recovery
-
-In development and test environments, administrators can use **Dev tools** to arm a one-shot failure after a selected checkpoint. Enter a workflow ID, choose the checkpoint and expiry, then arm the plan. Run an investigation with that same workflow ID; the first attempt fails after persisting the checkpoint, and a retry resumes from it.
+Development and test environments include administrator-only failure injection.
+Use **Dev tools** to arm a one-shot failure after a selected checkpoint for a
+workflow ID. Run an investigation with that ID. The first attempt fails after
+persisting the checkpoint; the retry resumes from it without repeating
+completed stages.
 
 ![Developer failure injection controls](images/dev-tools-failure-injection.png)
 
-## Verification
+This exercise demonstrates why workflow state, operation IDs, and idempotent
+report publication belong outside the model conversation.
+
+## Verify changes
+
+Run the full test suite and repository checks:
 
 ```bash
 python3 -m pytest
@@ -124,22 +157,21 @@ bash -n deploy-all.sh
 node --check frontend/app.js
 ```
 
-## Repository Structure
+## Repository map
 
-| Path | Purpose |
+| Path | What to study |
 | --- | --- |
-| `ledgerflow/` | Agent Runtime, planning, retrieval, evidence reasoning, and report synthesis |
-| `cloudformation/` | Infrastructure stacks, deployment orchestration, and fixture ingestion |
-| `lambda/` | Gateway tools and web application API |
+| `ledgerflow/` | Runtime agent, planning, retrieval, evidence, and report synthesis |
+| `lambda/` | Gateway tools and web application handlers |
 | `frontend/` | Investigation and administration console |
-| `tests/` | Runtime, retrieval, recovery, and infrastructure contract tests |
-| `deploy-all.sh` | End-to-end AWS deployment |
+| `cloudformation/` | Templates, manifest, deployment orchestration, and fixture loading |
+| `tests/` | Runtime, retrieval, recovery, web, and infrastructure contract tests |
+| `TUTORIAL.md` | Detailed concepts and implementation walkthrough |
+| `DEPLOYMENT.md` | Operator procedures for deployment and recovery |
 
-## Documentation
+## AI Assistance
 
-- [`CASE_STUDY.md`](CASE_STUDY.md): Business context, requirements, scenarios, and acceptance criteria.
-- [`TUTORIAL.md`](TUTORIAL.md): Technology choices, implementation details, and verification guide.
-- [`DEPLOYMENT.md`](DEPLOYMENT.md): AWS deployment and operational procedures.
+This case study and its implementation were created with substantial assistance from AI. AI generated much of the code and helped develop the accompanying materials, while I directed the architecture, made the design decisions, and reviewed the results. This project is intended as a tutorial.
 
 ## License
 
