@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Convert resolved matching-stack JSON configuration into CFN parameters."""
+"""Convert resolved stack configuration into CloudFormation parameters.
+
+This is a standalone inspection/compatibility utility: it turns a stack JSON
+configuration's ``Configuration`` entries into the parameter-list shape used
+by CloudFormation APIs.  The current deployment planner performs the same
+conversion in memory with ``configuration_values`` before passing overrides
+to the SAM deployment adapter.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +21,8 @@ def to_parameters(configuration: dict[str, Any]) -> list[dict[str, str]]:
     for entry in configuration.get("Configuration", []):
         if entry.get("CreateParameter", True) is False:
             continue
-        parameters.append({"ParameterKey": str(entry["Key"]), "ParameterValue": str(entry["Value"])})
+        parameters.append({"ParameterKey": str(
+            entry["Key"]), "ParameterValue": str(entry["Value"])})
     return parameters
 
 

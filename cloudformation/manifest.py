@@ -1,15 +1,39 @@
 #!/usr/bin/env python3
 """Load and validate LedgerFlow's deployment manifest.
 
-The manifest is intentionally small and declarative.  It owns stack ordering,
-dependencies, naming, and lifecycle-step placement.  A stack's JSON parameter
-file is derived from its template path, so the two cannot drift apart in the
-deployment metadata.
+``cloudformation/deployment.yaml`` is the deployment control plane: a small,
+declarative description of the independent CloudFormation stacks and the
+non-CloudFormation actions that must happen around them.  It owns:
+
+* stack identifiers, template locations, and dependency edges;
+* the naming convention used for every environment;
+* the lifecycle steps that run before or after stack boundaries; and
+* the canonical order used by validation, planning, deployment, and recovery.
+
+The implementation treats the stack list as a directed acyclic graph rather
+than as a hard-coded sequence.  ``depends_on`` expresses the real reason one
+stack needs another, while a stable topological sort turns that graph into an
+executable order.  This permits independent branches to remain independent,
+preserves the manifest's order when several stacks are ready, and lets a
+single-stack retry reconstruct the outputs of all transitive predecessors.
+
+The stacks intentionally remain separate CloudFormation/SAM deployments.
+Their ordinary outputs are written to a deployment context and resolved into
+later stack parameters, avoiding nested stacks and CloudFormation
+Export/Import coupling.  The manifest therefore describes orchestration and
+identity; the individual YAML templates still own AWS resources and the JSON
+files still own parameter values.
+
+Each stack's JSON configuration path is derived from its template path, so a
+manifest entry cannot accidentally pair one stack's template with another
+stack's configuration.  Loading the manifest validates paths, identifiers,
+dependencies, lifecycle references, cycles, and lifecycle placement before
+any AWS call is made.
 
 PyYAML is used when it is available, but it is not a deployment-host
-requirement.  The checked-in manifest uses a deliberately narrow YAML shape and
-has a small standard-library fallback parser for environments that only install
-the documented boto3 dependency.
+requirement.  The checked-in manifest uses a deliberately narrow YAML shape,
+so a small standard-library fallback parser supports environments that only
+install the documented deployment dependencies.
 """
 
 from __future__ import annotations
@@ -30,7 +54,11 @@ _ALLOWED_NAME_FIELDS = {"name", "environment", "id"}
 
 @dataclass(frozen=True)
 class StackDefinition:
-    """One independent CloudFormation/SAM stack in the deployment graph."""
+    """One independent CloudFormation/SAM stack in the deployment graph.
+
+    ``depends_on`` records prerequisite stack IDs, not an arbitrary execution
+    order.  The graph is later sorted by ``DeploymentManifest.stack_ids``.
+    """
 
     stack_id: str
     template_path: Path
@@ -40,7 +68,13 @@ class StackDefinition:
 
 @dataclass(frozen=True)
 class LifecycleStep:
-    """A named, allow-listed action positioned around stack deployment."""
+    """A named, allow-listed action positioned around stack deployment.
+
+    ``before`` and ``after`` attach an action to stack boundaries.  The
+    orchestrator maps the validated ``handler`` name to an implementation and
+    refuses unsupported handlers, keeping the manifest declarative rather than
+    allowing it to execute arbitrary code.
+    """
 
     step_id: str
     handler: str
@@ -50,7 +84,13 @@ class LifecycleStep:
 
 @dataclass(frozen=True)
 class DeploymentManifest:
-    """Validated deployment metadata and graph operations."""
+    """Validated deployment metadata and graph operations.
+
+    This object is the shared model consumed by validation, planning, the SAM
+    adapter, and the full deployment orchestrator.  Keeping those operations
+    here prevents each command from developing a subtly different stack order
+    or environment-specific naming rule.
+    """
 
     path: Path
     version: int
@@ -61,7 +101,14 @@ class DeploymentManifest:
 
     @property
     def stack_ids(self) -> tuple[str, ...]:
-        """Return a stable topological order, preserving manifest tie order."""
+        """Return a stable topological order, preserving manifest tie order.
+
+        Kahn's algorithm repeatedly selects stacks whose prerequisites have
+        already been emitted.  The heap uses each stack's original manifest
+        position as a tie-breaker, making deployments deterministic while
+        still respecting the dependency graph.  A cycle cannot produce a full
+        order and is reported instead of silently deploying a partial system.
+        """
 
         positions = {stack.stack_id: index for index, stack in enumerate(self.stacks)}
         dependencies = {stack.stack_id: set(stack.depends_on) for stack in self.stacks}
@@ -89,6 +136,8 @@ class DeploymentManifest:
         return tuple(order)
 
     def definition(self, stack_id: str) -> StackDefinition:
+        """Look up one stack and provide a useful error for unknown IDs."""
+
         for stack in self.stacks:
             if stack.stack_id == stack_id:
                 return stack
@@ -96,6 +145,8 @@ class DeploymentManifest:
         raise ValueError(f"unknown stack {stack_id}; choose from {choices}")
 
     def stack_name(self, environment: str, stack_id: str) -> str:
+        """Build the stable CloudFormation stack name for an environment."""
+
         self.definition(stack_id)
         try:
             return self.stack_name_pattern.format(name=self.name, environment=environment, id=stack_id)
@@ -103,7 +154,12 @@ class DeploymentManifest:
             raise ValueError(f"invalid stack_name_pattern in {self.path}: {self.stack_name_pattern!r}") from exc
 
     def predecessors(self, stack_id: str) -> tuple[str, ...]:
-        """Return all transitive predecessors in deployment order."""
+        """Return all transitive predecessors in deployment order.
+
+        This is used when a deployment resumes at a later stack: the planner
+        can hydrate the context from every earlier stack that may provide an
+        output, not only the stack named immediately in ``depends_on``.
+        """
 
         self.definition(stack_id)
         needed: set[str] = set()
@@ -118,7 +174,13 @@ class DeploymentManifest:
         return tuple(candidate for candidate in self.stack_ids if candidate in needed)
 
     def select_stack_ids(self, selected: str | None = None, start: str | None = None) -> tuple[str, ...]:
-        """Select one stack, or a stack and every downstream dependency."""
+        """Select a full deployment, one stack, or a downstream slice.
+
+        ``--stack`` is for a targeted update.  ``--from`` selects the named
+        stack plus every stack that depends on it, which is useful after
+        repairing an earlier stack.  Results remain in canonical topological
+        order so partial deployments obey the same graph rules as full ones.
+        """
 
         if selected and start:
             raise ValueError("--stack and --from cannot be used together")
@@ -139,6 +201,8 @@ class DeploymentManifest:
         return tuple(stack_id for stack_id in self.stack_ids if stack_id in selected_ids)
 
     def steps_before(self, stack_id: str) -> tuple[LifecycleStep, ...]:
+        """Return lifecycle actions that run immediately before a stack."""
+
         self.definition(stack_id)
         return tuple(
             step
@@ -147,6 +211,13 @@ class DeploymentManifest:
         )
 
     def steps_after(self, stack_id: str, deployed: Iterable[str] = ()) -> tuple[LifecycleStep, ...]:
+        """Return eligible actions that run after a stack is deployed.
+
+        An ``after`` step may name multiple stacks.  It is released only when
+        all of those stacks have been deployed, preventing actions such as
+        fixture ingestion from running against an incomplete dependency set.
+        """
+
         self.definition(stack_id)
         deployed_ids = set(deployed)
         return tuple(
@@ -180,7 +251,13 @@ def _scalar(value: str) -> Any:
 
 
 def _parse_minimal_yaml(text: str) -> dict[str, Any]:
-    """Parse the constrained manifest shape without a third-party package."""
+    """Parse the constrained manifest shape without a third-party package.
+
+    This is intentionally not a general YAML parser.  Restricting the
+    fallback to the manifest's known top-level mappings and list-of-mapping
+    sections makes the dependency-light path predictable and avoids silently
+    accepting YAML features the deployment validator does not understand.
+    """
 
     result: dict[str, Any] = {}
     section: str | None = None
@@ -218,6 +295,8 @@ def _parse_minimal_yaml(text: str) -> dict[str, Any]:
 
 
 def _read_document(path: Path) -> dict[str, Any]:
+    """Read the manifest with PyYAML or the constrained fallback parser."""
+
     text = path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore[import-not-found]
@@ -245,6 +324,8 @@ def _as_string_list(value: Any, *, field: str) -> tuple[str, ...]:
 
 
 def _relative_path(root: Path, value: Any, *, field: str) -> Path:
+    """Resolve a manifest path while preventing directory traversal."""
+
     relative = Path(_as_string(value, field=field))
     if relative.is_absolute():
         raise ValueError(f"manifest field {field} must be relative to {root}")
@@ -257,6 +338,8 @@ def _relative_path(root: Path, value: Any, *, field: str) -> Path:
 
 
 def _validate_name_pattern(pattern: str, path: Path) -> None:
+    """Allow only the fields needed for deterministic stack naming."""
+
     try:
         fields = list(Formatter().parse(pattern))
     except ValueError as exc:
@@ -280,22 +363,13 @@ def _topological_order(stacks: tuple[StackDefinition, ...]) -> tuple[str, ...]:
     return manifest.stack_ids
 
 
-def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifest:
-    """Read, validate, and return a deployment manifest."""
-
-    manifest_path = Path(path).expanduser().resolve()
-    payload = _read_document(manifest_path)
-    version = payload.get("version")
-    if version != 1:
-        raise ValueError(f"unsupported deployment manifest version {version!r}; expected 1")
-    name = _as_string(payload.get("name"), field="name")
-    stack_name_pattern = _as_string(payload.get("stack_name_pattern"), field="stack_name_pattern")
-    _validate_name_pattern(stack_name_pattern, manifest_path)
+def _load_stacks(payload: dict[str, Any], root: Path) -> tuple[StackDefinition, ...]:
+    """Parse stack entries and validate the deployment dependency graph."""
 
     raw_stacks = payload.get("stacks")
     if not isinstance(raw_stacks, list) or not raw_stacks:
         raise ValueError("manifest field stacks must be a non-empty list")
-    root = manifest_path.parent
+
     stacks: list[StackDefinition] = []
     seen_stack_ids: set[str] = set()
     for index, raw_stack in enumerate(raw_stacks):
@@ -307,12 +381,16 @@ def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifes
         if stack_id in seen_stack_ids:
             raise ValueError(f"duplicate stack id {stack_id}")
         seen_stack_ids.add(stack_id)
+
         template_path = _relative_path(root, raw_stack.get("template"), field=f"stacks[{index}].template")
         if not template_path.exists():
             raise ValueError(f"missing stack template for {stack_id}: {template_path}")
+        # The JSON file is derived from the template filename so the manifest
+        # cannot accidentally pair unrelated template and config files.
         config_path = template_path.with_suffix(".json")
         if not config_path.exists():
             raise ValueError(f"missing derived stack configuration for {stack_id}: {config_path}")
+
         depends_on = _as_string_list(raw_stack.get("depends_on", []), field=f"stacks[{index}].depends_on")
         if stack_id in depends_on:
             raise ValueError(f"stack {stack_id} cannot depend on itself")
@@ -323,12 +401,21 @@ def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifes
         unknown = set(stack.depends_on) - stack_ids
         if unknown:
             raise ValueError(f"stack {stack.stack_id} depends on unknown stack(s): {', '.join(sorted(unknown))}")
+
     stack_tuple = tuple(stacks)
+    # Force the graph check now so malformed cycles fail while loading rather
+    # than later when a deployment command asks for the execution order.
     _topological_order(stack_tuple)
+    return stack_tuple
+
+
+def _load_steps(payload: dict[str, Any], stack_ids: set[str]) -> tuple[LifecycleStep, ...]:
+    """Parse lifecycle steps and validate every stack reference."""
 
     raw_steps = payload.get("steps", [])
     if not isinstance(raw_steps, list):
         raise ValueError("manifest field steps must be a list")
+
     steps: list[LifecycleStep] = []
     seen_step_ids: set[str] = set()
     for index, raw_step in enumerate(raw_steps):
@@ -349,6 +436,43 @@ def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifes
         if not after and not before:
             raise ValueError(f"lifecycle step {step_id} must specify after and/or before")
         steps.append(LifecycleStep(step_id, handler, after, before))
+    return tuple(steps)
+
+
+def _validate_step_boundaries(manifest: DeploymentManifest) -> None:
+    """Reject lifecycle steps whose before/after sides overlap in order."""
+
+    positions = {stack_id: index for index, stack_id in enumerate(manifest.stack_ids)}
+    for step in manifest.steps:
+        if step.after and step.before:
+            latest_after = max(positions[stack_id] for stack_id in step.after)
+            earliest_before = min(positions[stack_id] for stack_id in step.before)
+            if latest_after >= earliest_before:
+                raise ValueError(f"lifecycle step {step.step_id} is placed across an invalid stack boundary")
+
+
+def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifest:
+    """Read, validate, and return the deployment manifest model.
+
+    Validation is deliberately front-loaded: duplicate IDs, missing paired
+    files, unknown dependencies, cycles, invalid lifecycle references, and
+    impossible before/after boundaries are rejected while loading.  Consumers
+    can therefore use the returned object for deployment decisions without
+    repeating structural checks at every call site.
+    """
+
+    manifest_path = Path(path).expanduser().resolve()
+    payload = _read_document(manifest_path)
+    version = payload.get("version")
+    if version != 1:
+        raise ValueError(f"unsupported deployment manifest version {version!r}; expected 1")
+    name = _as_string(payload.get("name"), field="name")
+    stack_name_pattern = _as_string(payload.get("stack_name_pattern"), field="stack_name_pattern")
+    _validate_name_pattern(stack_name_pattern, manifest_path)
+
+    root = manifest_path.parent
+    stack_tuple = _load_stacks(payload, root)
+    steps = _load_steps(payload, {stack.stack_id for stack in stack_tuple})
 
     manifest = DeploymentManifest(
         path=manifest_path,
@@ -356,13 +480,9 @@ def load_manifest(path: Path | str = DEFAULT_MANIFEST_PATH) -> DeploymentManifes
         name=name,
         stack_name_pattern=stack_name_pattern,
         stacks=stack_tuple,
-        steps=tuple(steps),
+        steps=steps,
     )
-    positions = {stack_id: index for index, stack_id in enumerate(manifest.stack_ids)}
-    for step in manifest.steps:
-        if step.after and step.before:
-            if max(positions[stack_id] for stack_id in step.after) >= min(positions[stack_id] for stack_id in step.before):
-                raise ValueError(f"lifecycle step {step.step_id} is placed across an invalid stack boundary")
+    _validate_step_boundaries(manifest)
     return manifest
 
 
